@@ -10,10 +10,7 @@ import javax.swing.text.MutableAttributeSet;
 import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLEditorKit;
 
-/**
- * Zpětné volání Callback pro parsování HTML dokumentů pomocí Swing ParserDelegatoru.
- * Vyhledává odkazy na další stránky a extrahuje text pro analýzu slov.
- */
+
 class ParserCallback extends HTMLEditorKit.ParserCallback {
 
     URI pageURI;
@@ -82,14 +79,13 @@ class ParserCallback extends HTMLEditorKit.ParserCallback {
         }
 
         String text = new String(data);
-        // Výraz pro extrakci slov (ignoruje čísla a speciální znaky)
         Pattern pattern = Pattern.compile("[\\p{L}]+");
         Matcher matcher = pattern.matcher(text);
 
         while (matcher.find()) {
             String word = matcher.group().toLowerCase();
-            // Počítáme jen slova delší než 1 znak
-            if (word.length() > 1) {
+            
+            if (word.length() > 1) {   // Počítáme jen slova delší než 1 znak
                 synchronized (wordCounts) {
                     wordCounts.put(word, wordCounts.getOrDefault(word, 0) + 1);
                 }
