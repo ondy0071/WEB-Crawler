@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    // Závislost pro parsování HTML (JSoup)
+
     implementation 'org.jsoup:jsoup:1.17.2'
 }
 
