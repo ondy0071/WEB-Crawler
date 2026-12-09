@@ -1,15 +1,10 @@
 package utb.fai;
 
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -22,6 +17,7 @@ public class App {
 
     private static final Pattern WORD_PATTERN = Pattern.compile("[\\p{L}]+");
     private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WebCrawler/1.0";
+    private static final Object COMPLETION_LOCK = new Object();
 
     public static void main(String[] args) {
         if (args.length < 1) {
@@ -47,64 +43,48 @@ public class App {
             }
         }
 
-        URI startUri;
-        try {
-            startUri = URI.create(args[0].trim());
-        } catch (IllegalArgumentException e) {
+        URI startUri = normalizeUri(args[0].trim());
+        if (startUri == null || !isHttpOrHttps(startUri)) {
             System.err.println("Neplatne URL: " + args[0]);
             return;
         }
 
         Set<URI> visited = ConcurrentHashMap.newKeySet();
         ConcurrentHashMap<String, AtomicInteger> wordCounts = new ConcurrentHashMap<>();
-        List<Future<?>> tasks = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger activeTasks = new AtomicInteger(0);
 
-        ExecutorService pool = Executors.newFixedThreadPool(4);
-        visited.add(startUri);
-        crawlPage(pool, tasks, visited, wordCounts, new URIinfo(startUri, 0), maxDepth, debugLevel);
-
-        boolean done = false;
-        while (!done) {
-            done = true;
-            List<Future<?>> snapshot;
-            synchronized (tasks) {
-                snapshot = new ArrayList<>(tasks);
-            }
-            for (Future<?> f : snapshot) {
-                if (!f.isDone()) {
-                    done = false;
-                    try {
-                        f.get(100, TimeUnit.MILLISECONDS);
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
+        if (visited.add(startUri)) {
+            startUrlThread(visited, wordCounts, activeTasks, new URIinfo(startUri, 0), maxDepth, debugLevel);
         }
 
-        pool.shutdown();
-        try {
-            pool.awaitTermination(10, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        synchronized (COMPLETION_LOCK) {
+            while (activeTasks.get() > 0) {
+                try {
+                    COMPLETION_LOCK.wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
         }
 
         printTopWords(wordCounts);
     }
 
-    private static void crawlPage(
-            ExecutorService pool,
-            List<Future<?>> tasks,
+    private static void startUrlThread(
             Set<URI> visited,
             ConcurrentHashMap<String, AtomicInteger> wordCounts,
+            AtomicInteger activeTasks,
             URIinfo current,
             int maxDepth,
             int debugLevel
     ) {
-        if (current.uri == null || current.depth > maxDepth) {
+        if (current == null || current.uri == null || current.depth > maxDepth) {
             return;
         }
 
-        Future<?> future = pool.submit(() -> {
+        activeTasks.incrementAndGet();
+        Thread worker = new Thread(() -> {
             try {
                 if (debugLevel > 0) {
                     System.err.println("Analyzing " + current.uri + " at depth " + current.depth);
@@ -127,21 +107,13 @@ public class App {
                         if (rawUrl == null || rawUrl.isBlank()) {
                             continue;
                         }
-                        try {
-                            URI next = URI.create(rawUrl.trim());
-                            String scheme = next.getScheme();
-                            if (scheme != null && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
-                                    && !next.isOpaque() && visited.add(next)) {
-                                if (debugLevel > 0) {
-                                    System.err.println("Adding URI: " + next + " at depth " + (current.depth + 1));
-                                }
-                                crawlPage(pool, tasks, visited, wordCounts,
-                                        new URIinfo(next, current.depth + 1), maxDepth, debugLevel);
-                            }
-                        } catch (IllegalArgumentException ex) {
+                        URI next = normalizeUri(rawUrl.trim());
+                        if (next != null && isHttpOrHttps(next) && visited.add(next)) {
                             if (debugLevel > 0) {
-                                System.err.println("Spatne URI: " + rawUrl);
+                                System.err.println("Adding URI: " + next + " at depth " + (current.depth + 1));
                             }
+                            startUrlThread(visited, wordCounts, activeTasks,
+                                    new URIinfo(next, current.depth + 1), maxDepth, debugLevel);
                         }
                     }
                 }
@@ -149,10 +121,39 @@ public class App {
                 if (debugLevel > 0) {
                     System.err.println("Chyba u " + current.uri + ": " + e.getMessage());
                 }
+            } finally {
+                if (activeTasks.decrementAndGet() == 0) {
+                    synchronized (COMPLETION_LOCK) {
+                        COMPLETION_LOCK.notifyAll();
+                    }
+                }
             }
         });
+        worker.setDaemon(false);
+        worker.start();
+    }
 
-        tasks.add(future);
+    private static URI normalizeUri(String raw) {
+        try {
+            URI uri = URI.create(raw);
+            if (uri.isOpaque()) {
+                return null;
+            }
+            return new URI(
+                    uri.getScheme() != null ? uri.getScheme().toLowerCase() : null,
+                    uri.getAuthority(),
+                    uri.getPath(),
+                    uri.getQuery(),
+                    null
+            );
+        } catch (IllegalArgumentException | URISyntaxException e) {
+            return null;
+        }
+    }
+
+    private static boolean isHttpOrHttps(URI uri) {
+        String scheme = uri.getScheme();
+        return scheme != null && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"));
     }
 
     private static void countWords(String text, ConcurrentHashMap<String, AtomicInteger> wordCounts) {
